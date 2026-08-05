@@ -83,8 +83,24 @@ def mouth_mask_from_landmarks(landmarks: np.ndarray, config: MouthRoiConfig) -> 
     return torch.from_numpy(mask)
 
 
+def count_usable_frames(dataset_dir: str, mode: str) -> int:
+    """图片数和音频特征帧数取较小值，跟 MouthRoiDataset 内部逻辑保持一致。"""
+    full_body_dir = os.path.join(dataset_dir, "full_body_img")
+    n_frames = count_jpgs(full_body_dir)
+    audio_feats_path = os.path.join(dataset_dir, _AUDIO_FEAT_FILE[mode])
+    audio_len = int(np.load(audio_feats_path, mmap_mode="r").shape[0])
+    return min(n_frames, audio_len)
+
+
 class MouthRoiDataset(Dataset):
-    def __init__(self, dataset_dir: str, mode: str, mouth_config: MouthRoiConfig | None = None):
+    def __init__(
+        self,
+        dataset_dir: str,
+        mode: str,
+        mouth_config: MouthRoiConfig | None = None,
+        start_idx: int = 0,
+        end_idx: int | None = None,
+    ):
         if mode not in _AUDIO_FEAT_FILE:
             raise ValueError(f"Unknown asr mode: {mode}")
         self.mode = mode
@@ -92,15 +108,23 @@ class MouthRoiDataset(Dataset):
 
         full_body_dir = os.path.join(dataset_dir, "full_body_img")
         landmarks_dir = os.path.join(dataset_dir, "landmarks")
-        n_frames = count_jpgs(full_body_dir)
-        self.img_path_list = [os.path.join(full_body_dir, f"{i}.jpg") for i in range(n_frames)]
-        self.lms_path_list = [os.path.join(landmarks_dir, f"{i}.lms") for i in range(n_frames)]
 
         audio_feats_path = os.path.join(dataset_dir, _AUDIO_FEAT_FILE[mode])
         self.audio_feats = np.load(audio_feats_path).astype(np.float32)
 
+        n_usable = min(self.audio_feats.shape[0], count_jpgs(full_body_dir))
+        end_idx = n_usable if end_idx is None else min(end_idx, n_usable)
+        start_idx = max(0, start_idx)
+        if start_idx >= end_idx:
+            raise ValueError(f"empty frame range: start_idx={start_idx}, end_idx={end_idx}")
+        # start_idx：这个切片对应的第一帧，在完整帧序列里的全局下标；
+        # 用来把本数据集内部的局部idx换算回音频特征数组（self.audio_feats没有切片，一直是全量）的全局位置
+        self.start_idx = start_idx
+        self.img_path_list = [os.path.join(full_body_dir, f"{i}.jpg") for i in range(start_idx, end_idx)]
+        self.lms_path_list = [os.path.join(landmarks_dir, f"{i}.lms") for i in range(start_idx, end_idx)]
+
     def __len__(self) -> int:
-        return min(self.audio_feats.shape[0], len(self.img_path_list))
+        return len(self.img_path_list)
 
     def _build_target_masked_and_mouth(self, idx: int):
         face_crop = load_face_crop(self.img_path_list[idx], self.lms_path_list[idx])
@@ -124,7 +148,9 @@ class MouthRoiDataset(Dataset):
         ref_T = ref_T if ref_T is not None else self._build_reference()
         img_concat_T = torch.cat([ref_T, masked_T], dim=0)
 
-        audio_feat = gather_audio_window(self.audio_feats, idx)
+        # self.audio_feats 是完整未切片的数组，idx 是本数据集（可能是train切片或val切片）内部的局部下标，
+        # 要加上 start_idx 换算回全局位置才能从音频特征里取对齐的窗口
+        audio_feat = gather_audio_window(self.audio_feats, self.start_idx + idx)
         audio_feat = reshape_audio_feat(audio_feat, self.mode)
 
         return img_concat_T, target_T, audio_feat, mouth_mask_T
@@ -146,8 +172,10 @@ class TemporalMouthRoiDataset(MouthRoiDataset):
         mode: str,
         mouth_config: MouthRoiConfig | None = None,
         temporal_stride: int = 1,
+        start_idx: int = 0,
+        end_idx: int | None = None,
     ):
-        super().__init__(dataset_dir, mode, mouth_config=mouth_config)
+        super().__init__(dataset_dir, mode, mouth_config=mouth_config, start_idx=start_idx, end_idx=end_idx)
         if temporal_stride < 1:
             raise ValueError("temporal_stride must be >= 1")
         self.temporal_stride = temporal_stride

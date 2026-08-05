@@ -11,6 +11,8 @@ from typing import Optional
 import cv2
 import numpy as np
 import torch
+# autocast让推理时能用FP16的算子自动切精度；推理没有反向传播，不需要 GradScaler；要求 CUDA 设备+Tensor Core才有加速效果
+from torch.amp import autocast
 
 from face_utils import (
     FACE_BORDER,
@@ -150,6 +152,9 @@ def _paste_back(
 
 def run(args, device: Optional[torch.device] = None):
     device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    # 输入尺寸全程固定（160x160脸部crop），开启后cuDNN只需第一次搜索最快卷积算法、后续复用；要求 CUDA 设备，CPU上无效但不会报错
+    torch.backends.cudnn.benchmark = device.type == "cuda"
+    amp_enabled = device.type == "cuda"
 
     audio_feats = np.load(args.audio_feat)
     img_dir = os.path.join(args.dataset, "full_body_img")
@@ -183,8 +188,10 @@ def run(args, device: Optional[torch.device] = None):
             audio_feat = gather_audio_window(audio_feats, i)
             audio_feat = reshape_audio_feat(audio_feat, args.asr)[None].to(device)
 
-            pred = net(img_concat_T, audio_feat)[0]
-            pred = (pred.cpu().numpy().transpose(1, 2, 0) * 255).astype(np.uint8)
+            # 推理时用autocast自动切FP16，没有反向传播所以不需要scaler；enabled=False时（CPU）等同原来的纯FP32
+            with autocast(device_type=device.type, enabled=amp_enabled):
+                pred = net(img_concat_T, audio_feat)[0]
+            pred = (pred.float().cpu().numpy().transpose(1, 2, 0) * 255).astype(np.uint8)
 
             _paste_back(img, pred, face_crop_ori, bbox, original_size)
             writer.write(img)

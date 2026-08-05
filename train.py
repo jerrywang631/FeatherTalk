@@ -15,6 +15,8 @@ import torch
 import torch.nn as nn
 import torchvision.models as tv_models
 from torch import optim
+# 混合精度训练：autocast自动切支持的算子到FP16，GradScaler防止FP16梯度下溢；要求 CUDA 设备+Tensor Core才有加速效果
+from torch.amp import GradScaler, autocast
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
@@ -95,7 +97,7 @@ class PerceptualLoss:
         self.content_func = self._build_content_func()
 
     def _build_content_func(self) -> nn.Sequential:
-        cnn = tv_models.vgg19(pretrained=True).features.to(self.device).eval()
+        cnn = tv_models.vgg19(weights=tv_models.VGG19_Weights.IMAGENET1K_V1).features.to(self.device).eval()
         for p in cnn.parameters():
             p.requires_grad_(False)
         model = nn.Sequential()
@@ -128,6 +130,7 @@ def resume_if_any(
     model: nn.Module,
     optimizer: optim.Optimizer,
     device: torch.device,
+    lr: float | None = None,
 ) -> int:
     """返回起始 epoch。空路径表示从头训练。"""
     if not resume_path:
@@ -139,11 +142,15 @@ def resume_if_any(
         model.load_state_dict(ckpt["model"])
         if "optimizer" in ckpt:
             optimizer.load_state_dict(ckpt["optimizer"])
+            if lr is not None:
+                # load_state_dict会把checkpoint里保存的旧学习率恢复回来，覆盖掉本次命令行传入的--lr；这里强制用当前--lr覆盖回去，让参数真正生效
+                for group in optimizer.param_groups:
+                    group["lr"] = lr
         start_epoch = int(ckpt.get("epoch", 0)) + 1
     else:
         model.load_state_dict(ckpt)
         start_epoch = 0
-    print(f"[resume] loaded from {resume_path}, start_epoch={start_epoch}")
+    print(f"[resume] loaded from {resume_path}, start_epoch={start_epoch}, lr={lr}")
     return start_epoch
 
 
@@ -167,20 +174,29 @@ def train_one_epoch(
     device: torch.device,
     progress_desc: str,
     dataset_len: int,
+    scaler: GradScaler,
 ):
     net.train()
+    # 只在CUDA设备上启用AMP（autocast），CPU模式下没有意义、直接跳过
+    amp_enabled = device.type == "cuda"
     with tqdm(total=dataset_len, desc=progress_desc, unit="img") as p:
         for imgs, labels, audio_feat in loader:
-            imgs = imgs.to(device)
-            labels = labels.to(device)
-            audio_feat = audio_feat.to(device)
-
-            preds = net(imgs, audio_feat)
-            loss = compute_total_loss(preds, labels, pixel_criterion, perceptual_loss)
+            imgs = imgs.to(device, non_blocking=True)
+            labels = labels.to(device, non_blocking=True)
+            audio_feat = audio_feat.to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            optimizer.step()
+            # 前向传播 + loss计算包在autocast里，让能用FP16的算子自动切精度；enabled=False时（CPU）等同原来的纯FP32
+            with autocast(device_type=device.type, enabled=amp_enabled):
+                preds = net(imgs, audio_feat)
+                loss = compute_total_loss(preds, labels, pixel_criterion, perceptual_loss)
+
+            # AMP标准三连：scaler放大loss再反传，避免FP16小梯度下溢成0
+            scaler.scale(loss).backward()
+            # scaler接管optimizer.step()，内部先检查梯度有没有溢出（inf/nan），溢出就跳过这次更新
+            scaler.step(optimizer)
+            # 根据这一步有没有溢出，动态调整下一步的放大倍数
+            scaler.update()
 
             p.set_postfix({"loss (batch)": loss.item()})
             p.update(imgs.shape[0])
@@ -203,6 +219,8 @@ def dump_sample(net: nn.Module, dataset, save_dir: str, epoch: int, device: torc
 def main():
     args = parse_args()
     device = get_training_device(args.allow_cpu)
+    # 输入尺寸全程固定（160x160脸部crop），开启后cuDNN只需第一个batch搜索最快卷积算法、后续复用；要求 CUDA 设备，CPU上无效但不会报错
+    torch.backends.cudnn.benchmark = device.type == "cuda"
 
     os.makedirs(args.save_dir, exist_ok=True)
     if args.see_res:
@@ -212,6 +230,8 @@ def main():
     loader = DataLoader(
         dataset, batch_size=args.batchsize, shuffle=True,
         drop_last=False, num_workers=args.num_workers,
+        # worker进程跨epoch保持存活、不重新创建，省掉Windows上重复spawn进程的开销；要求 num_workers > 0
+        # 配合 .to(device, non_blocking=True) 用锁页内存重叠CPU→GPU拷贝和计算，单独开收益有限
         persistent_workers=args.num_workers > 0, pin_memory=True,
     )
 
@@ -219,8 +239,10 @@ def main():
     optimizer = optim.Adam(net.parameters(), lr=args.lr)
     pixel_criterion = nn.L1Loss()
     perceptual_loss = PerceptualLoss(nn.MSELoss(), device=device)
+    # enabled=False时(CPU)GradScaler所有方法变成空操作，等价于直接用loss.backward()/optimizer.step()
+    scaler = GradScaler(device.type, enabled=device.type == "cuda")
 
-    start_epoch = resume_if_any(args.resume, net, optimizer, device)
+    start_epoch = resume_if_any(args.resume, net, optimizer, device, lr=args.lr)
 
     for epoch in range(start_epoch, args.epochs):
         train_one_epoch(
@@ -229,6 +251,7 @@ def main():
             device,
             progress_desc=f"Epoch {epoch + 1}/{args.epochs}",
             dataset_len=len(dataset),
+            scaler=scaler,
         )
 
         is_save_epoch = (epoch + 1) % args.save_every == 0
