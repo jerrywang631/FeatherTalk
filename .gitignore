@@ -71,3 +71,6 @@ syncnet_ckpt/
 !demo/*.jpg
 !demo/*.png
 !demo/*.mp4
+
+# Keep checkpoint comparison videos I chose to publish.
+!compare_*.mp4
