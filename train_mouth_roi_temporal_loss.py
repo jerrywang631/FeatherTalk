@@ -14,6 +14,9 @@ from torch import optim
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
+# 混合精度训练用到的两个类：autocast自动把支持的算子切到FP16，GradScaler防止FP16梯度下溢；要求 CUDA 设备且显卡带 Tensor Core 才有加速效果
+from torch.amp import GradScaler, autocast
+
 from dataset_mouth_roi import MouthRoiConfig, TemporalMouthRoiDataset
 from model_factory import UNET_CHOICES, create_model
 from train import PerceptualLoss, get_training_device, resume_if_any, save_checkpoint
@@ -123,37 +126,52 @@ def train_one_epoch(
     temporal_weight: float,
     temporal_mouth_weight: float,
     perceptual_weight: float,
+    scaler: GradScaler,
 ):
     net.train()
+    # 只在CUDA设备上启用AMP相关逻辑（autocast/channels_last），CPU模式下这些优化没有意义、直接跳过
+    amp_enabled = device.type == "cuda"
     with tqdm(total=dataset_len * 2, desc=progress_desc, unit="frame") as progress:
         for imgs, labels, audio_feat, mouth_masks in loader:
-            imgs = imgs.to(device)
-            labels = labels.to(device)
-            audio_feat = audio_feat.to(device)
-            mouth_masks = mouth_masks.to(device)
+            imgs = imgs.to(device, non_blocking=True)
+            labels = labels.to(device, non_blocking=True)
+            audio_feat = audio_feat.to(device, non_blocking=True)
+            mouth_masks = mouth_masks.to(device, non_blocking=True)
 
             batch_size, pair_len = imgs.shape[:2]
             flat_imgs = imgs.reshape(batch_size * pair_len, *imgs.shape[2:])
             flat_audio = audio_feat.reshape(batch_size * pair_len, *audio_feat.shape[2:])
 
-            flat_preds = net(flat_imgs, flat_audio)
-            preds = flat_preds.reshape(batch_size, pair_len, *flat_preds.shape[1:])
-
-            loss, parts = compute_total_loss(
-                preds,
-                labels,
-                mouth_masks,
-                pixel_criterion,
-                perceptual_loss,
-                mouth_weight,
-                temporal_weight,
-                temporal_mouth_weight,
-                perceptual_weight,
-            )
+            if amp_enabled:
+                # channels_last 让卷积按 NHWC 摆放，配合 Tensor Core 更快；要求 CUDA 设备
+                flat_imgs = flat_imgs.to(memory_format=torch.channels_last)
+                # 同上，音频分支输入也是过卷积的 4D 张量，同样转成 channels_last 才能保持格式一致、不被内部隐式转换抵消收益
+                flat_audio = flat_audio.to(memory_format=torch.channels_last)
 
             optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            optimizer.step()
+            # 前向传播 + loss计算包在autocast里，让能用FP16的算子自动切精度；enabled=False时（CPU）行为等同原来的纯FP32
+            with autocast(device_type=device.type, enabled=amp_enabled):
+                flat_preds = net(flat_imgs, flat_audio)
+                preds = flat_preds.reshape(batch_size, pair_len, *flat_preds.shape[1:])
+
+                loss, parts = compute_total_loss(
+                    preds,
+                    labels,
+                    mouth_masks,
+                    pixel_criterion,
+                    perceptual_loss,
+                    mouth_weight,
+                    temporal_weight,
+                    temporal_mouth_weight,
+                    perceptual_weight,
+                )
+
+            # AMP标准三连：scaler放大loss再反传，避免FP16小梯度下溢成0
+            scaler.scale(loss).backward()
+            # scaler接管optimizer.step()，内部会先检查梯度有没有溢出（inf/nan），溢出就跳过这一步更新
+            scaler.step(optimizer)
+            # 根据这一步有没有溢出，动态调整下一步的放大倍数
+            scaler.update()
 
             progress.set_postfix(
                 {
@@ -191,6 +209,8 @@ def dump_sample(net: nn.Module, dataset: TemporalMouthRoiDataset, save_dir: str,
 def main():
     args = parse_args()
     device = get_training_device(args.allow_cpu)
+    # 输入尺寸全程固定（160x160脸部crop），开启后cuDNN只需第一个batch搜索最快卷积算法、后续复用；要求 CUDA 设备，CPU上无效但不会报错
+    torch.backends.cudnn.benchmark = device.type == "cuda"
 
     os.makedirs(args.save_dir, exist_ok=True)
     if args.see_res:
@@ -216,14 +236,21 @@ def main():
         shuffle=True,
         drop_last=False,
         num_workers=args.num_workers,
+        # worker进程在多个epoch之间保持存活、不重新创建，省掉每个epoch重复spawn进程的开销；要求 num_workers > 0 才有意义，Windows上收益更明显
         persistent_workers=args.num_workers > 0,
+        # 用锁页内存加速CPU→GPU拷贝，需要配合上面 .to(device, non_blocking=True) 才能真正重叠传输和计算，否则只是省一点拷贝时间
         pin_memory=True,
     )
 
     net = create_model(args.asr, args.unet).to(device)
+    if device.type == "cuda":
+        # 模型权重也要转成 channels_last，否则输入格式和权重格式不一致，PyTorch会偷偷转换回去，白做前面的优化；要求 CUDA 设备
+        net = net.to(memory_format=torch.channels_last)
     optimizer = optim.Adam(net.parameters(), lr=args.lr)
     pixel_criterion = nn.L1Loss()
     perceptual_loss = PerceptualLoss(nn.MSELoss(), device=device)
+    # enabled=False时(CPU)GradScaler所有方法变成空操作，跟直接用loss.backward()/optimizer.step()等价，所以CPU分支不用额外写if/else
+    scaler = GradScaler(device.type, enabled=device.type == "cuda")
 
     start_epoch = resume_if_any(args.resume, net, optimizer, device)
 
@@ -241,6 +268,7 @@ def main():
             temporal_weight=args.temporal_weight,
             temporal_mouth_weight=args.temporal_mouth_weight,
             perceptual_weight=args.perceptual_weight,
+            scaler=scaler,
         )
 
         is_save_epoch = (epoch + 1) % args.save_every == 0
