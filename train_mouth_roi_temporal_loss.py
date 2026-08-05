@@ -216,6 +216,8 @@ def main():
         shuffle=True,
         drop_last=False,
         num_workers=args.num_workers,
+        persistent_workers=args.num_workers > 0,
+        pin_memory=True,
     )
 
     net = create_model(args.asr, args.unet).to(device)
