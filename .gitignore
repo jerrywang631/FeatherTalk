@@ -48,6 +48,7 @@ release_assets/
 *.npz
 *.jsonl
 *.zip
+*.lms
 
 # Model artifacts
 checkpoint/
